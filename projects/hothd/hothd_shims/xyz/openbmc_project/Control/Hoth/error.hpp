@@ -19,11 +19,29 @@
 
 namespace sdbusplus::error::xyz::openbmc_project::control::hoth {
 
+class CommandFailure : public std::exception {
+public:
+    const char* what() const noexcept override { return "CommandFailure"; }
+};
+
+class ExpectedInfoNotFound : public std::exception {
+public:
+    const char* what() const noexcept override { return "ExpectedInfoNotFound"; }
+};
+
+class FirmwareFailure : public std::exception {
+public:
+    const char* what() const noexcept override { return "FirmwareFailure"; }
+};
+
+class InterfaceError : public std::exception {
+public:
+    const char* what() const noexcept override { return "InterfaceError"; }
+};
+
 class ResponseFailure : public std::exception {
 public:
-    const char* what() const noexcept override {
-        return "ResponseFailure";
-    }
+    const char* what() const noexcept override { return "ResponseFailure"; }
 };
 
 } // namespace sdbusplus::error::xyz::openbmc_project::control::hoth

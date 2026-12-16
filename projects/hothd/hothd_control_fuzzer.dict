@@ -1,0 +1,15 @@
+# OpenTitan SKU IDs parsed in asset.cpp
+"TI02"
+"TI03"
+# Persistent panic info magic in ec_util.cpp
+"Pnc!"
+# EC_CMD_BOARD_SPECIFIC_BASE + EC_PRV_CMD_HOTH_CRYPTA (0x3E00 + 0x0003 = 0x3E03)
+"\x03\x3e"
+# EC_CMD_BOARD_SPECIFIC_BASE + EC_PRV_CMD_HOTH_TPM (0x3E00 + 0x0033 = 0x3E33)
+"\x33\x3e"
+# TPM_CC_Startup (0x00000144, big-endian)
+"\x00\x00\x01\x44"
+# SUPPORTED_STRUCT_VERSION (3) + checksum + CRYPTA command header
+"\x03\x00\x03\x3e\x00\x00"
+# SUPPORTED_STRUCT_VERSION (3) + checksum + TPM command header
+"\x03\x00\x33\x3e\x00\x00"

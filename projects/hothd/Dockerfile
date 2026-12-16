@@ -16,13 +16,24 @@
 
 FROM gcr.io/oss-fuzz-base/base-builder:ubuntu-24-04
 
-RUN apt-get update && apt-get install -y libfmt-dev libboost-dev
+RUN apt-get update && apt-get install -y libboost-dev libabsl-dev
+
+# Install modern header-only fmt (11.1.4, providing fmt::println required by
+# hothd) into /usr/local/include so third-party headers are not counted under
+# /src in coverage reports.
+RUN git clone --depth 1 --branch 11.1.4 https://github.com/fmtlib/fmt /tmp/fmt \
+    && cp -r /tmp/fmt/include/fmt /usr/local/include/fmt \
+    && rm -rf /tmp/fmt
 
 RUN git clone --depth 1 https://gbmc.googlesource.com/hothd hothd
 RUN git clone --depth 1 https://github.com/openbmc/stdplus stdplus
 
 COPY build.sh $SRC/
 COPY hothd_payload_fuzzer.cc $SRC/
+COPY hothd_host_command_fuzzer.cc $SRC/
+COPY hothd_control_fuzzer.cc $SRC/
+COPY hothd_payload_fuzzer.dict $SRC/
+COPY hothd_control_fuzzer.dict $SRC/
 COPY hothd_shims $SRC/hothd_shims
 
 WORKDIR $SRC

@@ -14,24 +14,29 @@
 //
 ////////////////////////////////////////////////////////////////////////////////
 
-#include <cstdint>
-#include <cstddef>
-#include <vector>
-#include <string>
-#include <cstring>
+// Fuzzes google::hoth::internal::PayloadUpdateImpl against fuzzer-controlled
+// firmware image bytes (via an in-memory Sys mock) and fuzzer-controlled Hoth
+// command responses (via a HostCommand mock).
+
 #include <algorithm>
-#include <span>
-#include <memory>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
 
 #include <fuzzer/FuzzedDataProvider.h>
 
+#include "google3/host_commands.h"
+#include "host_command.hpp"
 #include "payload_update.hpp"
 #include "sys.hpp"
-#include "host_command.hpp"
-#include "google3/host_commands.h"
 
-// Mock the Sys interface to read from fuzzer data in memory
+// Mock the Sys interface to read from fuzzer data in memory.
 class FuzzerSys : public google::hoth::internal::Sys {
 public:
     FuzzerSys(const uint8_t* data, size_t size) : data_(data), size_(size), offset_(0) {}
@@ -47,14 +52,21 @@ public:
     off_t lseek(int fd, off_t offset, int whence) const override {
         if (whence == SEEK_SET) {
             if (offset < 0 || static_cast<size_t>(offset) > size_) return -1;
-            offset_ = offset;
+            offset_ = static_cast<size_t>(offset);
         } else if (whence == SEEK_END) {
             offset_ = size_;
         } else if (whence == SEEK_CUR) {
-            if (static_cast<ssize_t>(offset_) + offset < 0 || static_cast<size_t>(offset_ + offset) > size_) return -1;
-            offset_ += offset;
+            if (offset < 0) {
+                uint64_t back = static_cast<uint64_t>(-(offset + 1)) + 1;
+                if (back > offset_) return -1;
+                offset_ -= static_cast<size_t>(back);
+            } else {
+                uint64_t fwd = static_cast<uint64_t>(offset);
+                if (fwd > size_ - offset_) return -1;
+                offset_ += static_cast<size_t>(fwd);
+            }
         }
-        return offset_;
+        return static_cast<off_t>(offset_);
     }
 
     ssize_t read(int fd, void* buf, size_t count) const override {
@@ -62,11 +74,11 @@ public:
         size_t to_read = std::min(count, size_ - offset_);
         std::memcpy(buf, data_ + offset_, to_read);
         offset_ += to_read;
-        return to_read;
+        return static_cast<ssize_t>(to_read);
     }
 
     ssize_t write(int fd, const void* buf, size_t count) const override {
-        return count; // dummy write
+        return static_cast<ssize_t>(count); // dummy write
     }
 
     int ioctl(int fd, uint64_t request, void* mtd) const override {
@@ -79,23 +91,75 @@ private:
     mutable size_t offset_;
 };
 
-// Mock the HostCommand interface to avoid real Hoth communication
+// Mock the HostCommand interface returning fuzzer-driven responses so all
+// PayloadUpdateImpl response-parsing and error-handling paths are exercised.
 class FuzzerHostCommand : public google::hoth::internal::HostCommand {
 public:
+    explicit FuzzerHostCommand(FuzzedDataProvider& provider) : provider_(provider) {}
+
     std::vector<uint8_t> sendCommand(const std::vector<uint8_t>& command) override {
         return {};
     }
-    std::vector<uint8_t> sendCommand(const std::vector<uint8_t>& command, std::chrono::milliseconds timeout) override {
+    std::vector<uint8_t> sendCommand(const std::vector<uint8_t>& command,
+                                     std::chrono::milliseconds timeout) override {
         return {};
     }
-    std::vector<uint8_t> sendCommand(uint16_t command, uint8_t commandVersion, const void* request, size_t requestSize) override {
-        // Return a dummy response with EC_RES_SUCCESS
-        std::vector<uint8_t> rsp(sizeof(google::hoth::internal::RspHeader), 0);
+    std::vector<uint8_t> sendCommand(uint16_t command, uint8_t commandVersion,
+                                     const void* request, size_t requestSize) override {
+        uint8_t mode = provider_.ConsumeIntegralInRange<uint8_t>(0, 7);
+        if (mode == 7) {
+            // Return raw fuzzer bytes (exercises short-header / extract errors).
+            size_t len = provider_.ConsumeIntegralInRange<size_t>(0, 64);
+            return provider_.ConsumeBytes<uint8_t>(len);
+        }
+
+        uint16_t result = google::hoth::internal::EC_RES_SUCCESS;
+        if (mode == 4) {
+            result = google::hoth::internal::EC_RES_INVALID_PARAM;
+        } else if (mode == 5) {
+            result = google::hoth::internal::EC_RES_ERROR;
+        } else if (mode == 6) {
+            result = 0xD004; // HOTH_PAYLOAD_UPDATE_CONFIRM_NO_PENDING_PAYLOAD
+        }
+
+        size_t payload_len = 0;
+        if (request != nullptr && requestSize >= sizeof(payload_update_packet) &&
+            result == google::hoth::internal::EC_RES_SUCCESS) {
+            payload_update_packet pkt = {};
+            std::memcpy(&pkt, request, sizeof(pkt));
+            switch (pkt.type) {
+                case PAYLOAD_UPDATE_READ:
+                    payload_len = (mode == 0 || mode == 1)
+                                      ? std::min<size_t>(pkt.len, 1024)
+                                      : provider_.ConsumeIntegralInRange<size_t>(0, 64);
+                    break;
+                case PAYLOAD_UPDATE_GET_STATUS:
+                    payload_len = sizeof(payload_update_status);
+                    break;
+                case PAYLOAD_UPDATE_CONFIRM:
+                    payload_len = sizeof(payload_update_confirm_response);
+                    break;
+                default:
+                    payload_len = 0;
+                    break;
+            }
+        }
+
+        std::vector<uint8_t> rsp(sizeof(google::hoth::internal::RspHeader) + payload_len, 0);
         auto* hdr = reinterpret_cast<google::hoth::internal::RspHeader*>(rsp.data());
-        hdr->result = google::hoth::internal::EC_RES_SUCCESS;
+        hdr->struct_version = google::hoth::internal::SUPPORTED_STRUCT_VERSION;
+        hdr->result = result;
+        hdr->data_len = static_cast<uint16_t>(payload_len);
+        if (payload_len > 0) {
+            auto body = provider_.ConsumeBytes<uint8_t>(payload_len);
+            std::memcpy(rsp.data() + sizeof(google::hoth::internal::RspHeader),
+                        body.data(), body.size());
+        }
         return rsp;
     }
-    std::vector<uint8_t> sendCommand(uint16_t command, uint8_t commandVersion, const void* request, size_t requestSize, std::chrono::milliseconds timeout) override {
+    std::vector<uint8_t> sendCommand(uint16_t command, uint8_t commandVersion,
+                                     const void* request, size_t requestSize,
+                                     std::chrono::milliseconds timeout) override {
         return sendCommand(command, commandVersion, request, requestSize);
     }
     uint64_t sendCommandAsync(const std::vector<uint8_t>& command) override {
@@ -107,11 +171,14 @@ public:
     bool communicationFailure() const override {
         return false;
     }
-    int collectHothLogsAsync(bool cleanupPromiseAfterExecution) override {
+    std::optional<int> collectHothLogsAsync(bool cleanupPromiseAfterExecution) override {
         return 0;
     }
     void collectUartLogsAsync() override {}
     void stopUartLogs() override {}
+
+private:
+    FuzzedDataProvider& provider_;
 };
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
@@ -119,12 +186,12 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
 
     FuzzedDataProvider provider(data, size);
 
-    // Allocate up to 80% of fuzzer data to represent the firmware file contents
+    // Allocate up to 80% of fuzzer data to represent the firmware file contents.
     size_t file_data_len = provider.ConsumeIntegralInRange<size_t>(0, provider.remaining_bytes() * 8 / 10);
     std::vector<uint8_t> file_data = provider.ConsumeBytes<uint8_t>(file_data_len);
 
     FuzzerSys fuzzer_sys(file_data.data(), file_data.size());
-    FuzzerHostCommand fuzzer_host_cmd;
+    FuzzerHostCommand fuzzer_host_cmd(provider);
     google::hoth::internal::PayloadUpdateImpl payload_update(&fuzzer_host_cmd, &fuzzer_sys);
 
     size_t action_count = 0;
@@ -139,8 +206,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
                 }
                 case 1: {
                     uint32_t offset = provider.ConsumeIntegral<uint32_t>();
-                    uint32_t size = provider.ConsumeIntegral<uint32_t>();
-                    payload_update.erase(offset, size);
+                    uint32_t erase_size = provider.ConsumeIntegral<uint32_t>();
+                    payload_update.erase(offset, erase_size);
                     break;
                 }
                 case 2: {
@@ -163,8 +230,14 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
                     break;
                 }
                 case 6: {
-                    auto side = provider.PickValueInArray({google::hoth::internal::Side::A, google::hoth::internal::Side::B});
-                    auto persistence = provider.PickValueInArray({google::hoth::internal::Persistence::kNonPersistent, google::hoth::internal::Persistence::kPersistent});
+                    auto side = provider.PickValueInArray({
+                        google::hoth::internal::Side::A,
+                        google::hoth::internal::Side::B,
+                    });
+                    auto persistence = provider.PickValueInArray({
+                        google::hoth::internal::Persistence::kNonPersistent,
+                        google::hoth::internal::Persistence::kPersistent,
+                    });
                     payload_update.activate(side, persistence);
                     break;
                 }
@@ -178,7 +251,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
                         payload_update_confirm_option::Enable_with_timeout,
                         payload_update_confirm_option::Disable,
                         payload_update_confirm_option::Confirm,
-                        payload_update_confirm_option::Get_timeout_values
+                        payload_update_confirm_option::Get_timeout_values,
                     });
                     uint32_t timeout = provider.ConsumeIntegral<uint32_t>();
                     uint64_t cookie = provider.ConsumeIntegral<uint64_t>();
@@ -187,7 +260,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
                 }
             }
         } catch (...) {
-            // Catch expected exceptions (e.g. from mock filesystem or D-Bus response failures)
+            // Catch expected exceptions (e.g. from mock filesystem or response errors).
         }
     }
 

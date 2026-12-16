@@ -1,0 +1,10 @@
+# Cr51 image descriptor magic ("_IMGDSC_")
+"_IMGDSC_"
+# HOTH_PAYLOAD_UPDATE_CONFIRM_NO_PENDING_PAYLOAD (0xD004, little-endian)
+"\x04\xd0"
+# Sector size 4096 bytes (0x00001000, little-endian)
+"\x00\x10\x00\x00"
+# Erase chunk size 131072 bytes (0x00020000, little-endian)
+"\x00\x00\x02\x00"
+# 0xff run (trimmed by trimAndSend)
+"\xff\xff\xff\xff\xff\xff\xff\xff"
